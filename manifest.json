@@ -1,0 +1,15 @@
+{
+  "name": "梅冬加工中心·送货台账",
+  "short_name": "梅冬台账",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#121826",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "https://cdn.jsdelivr.net/npm/simple-icons@v9/icons/airtable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
