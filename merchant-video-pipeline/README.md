@@ -51,3 +51,13 @@ python3 short_video_pipeline.py
 成片输出 `./outputs/<job_id>/<job_id>_final.mp4`（1080x1920）。
 
 合规：只克隆本人或已明确授权的声音/形象，商家签署授权；生成内容按平台规则标注AI。
+
+## 2026-12-26 选型更新：首选闪剪开放API
+对比 HeyGen+MiniMax / 阿里云数字人 / 闪剪 / 蝉镜 后选闪剪为首选：
+中文原生、数字人+智能剪辑+字幕一体、开放API百元级开通、算力约2.8元/分钟（一分钟口播约2.8元，25秒约1.2元）；
+蝉镜API需专业版666元/月且商用授权偏企业版；阿里云数字人有停服时间线、API后付费6元/分钟；
+HeyGen+MiniMax质量高但美元支付、需公网URL，保留为备选骨架（本目录代码）。
+商家网页产品 merchant-video-app 已新增「数字人版」模式接闪剪骨架
+（digital_client.py，密钥环境变量 SHANJIAN_API_KEY，公网后端 PUBLIC_BASE_URL）。
+未注册付费：开通后须按 openapi-doc.shanjian.tv 核对接口路径/字段并小额验证一条再卖。
+获客方案见 merchant-video-app/获客渠道方案.md。
