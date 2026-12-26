@@ -7,8 +7,18 @@
 4. DigitalHumanClient.wait_and_download 未处理 failed 状态，会空转到超时
 5. compose_scene 字幕路径转义补全
 
-注意：voice/avatar API 地址为占位示例（example-tts.com / example-avatar.com），
-需替换为真实服务并通过环境变量注入密钥后才能运行。
+推荐服务（2026-12 调研，见 README 对比表）：
+- 声音克隆：MiniMax Speech 2.8（中文强、10秒样本克隆、$1.50/音色 +
+  Turbo $60/百万字符）。接口：POST /v1/files/upload -> /v1/voice_clone -> /v1/t2a_v2
+- 口型驱动：HeyGen Lipsync API（Speed $0.84/分钟、Precision $1.74/分钟，
+  无需订阅、最低充$5）。接口：POST /v3/lipsyncs -> GET /v3/lipsyncs/{id}
+  注意 HeyGen 需要公网可访问的视频/音频 URL（或先上传 asset 拿 asset_id），
+  本地文件需先传到对象存储（如 Cloudflare R2）再把 URL 填入 SceneSpec。
+- 备选：量大后自建 MuseTalk 云GPU（MIT，约4GB显存，成本约$0.006/分钟视频，
+  但256px人脸区、需运维）；声音备选 Fish Audio / 本地 Qwen3-TTS（零边际成本）。
+
+密钥只从环境变量读，禁止写死在代码里。未注册付费账号前本代码为接口骨架，
+字段以各服务官方文档为准，接入时需用真实账号小额验证一次。
 """
 
 import asyncio
@@ -34,11 +44,15 @@ logger = logging.getLogger("ShortVideoPipeline")
 
 @dataclass
 class APIConfig:
-    voice_api_base: str = os.getenv("VOICE_API_BASE", "https://api.example-tts.com/v1")
-    voice_api_key: str = os.getenv("VOICE_API_KEY", "your_voice_api_key")
+    # MiniMax（国内站 api.minimaxi.com / 国际站 api.minimax.io，按账号区域选）
+    minimax_api_base: str = os.getenv("MINIMAX_API_BASE", "https://api.minimax.io")
+    minimax_api_key: str = os.getenv("MINIMAX_API_KEY", "")
+    minimax_model: str = os.getenv("MINIMAX_MODEL", "speech-2.8-turbo")  # hd 更贵更稳
 
-    avatar_api_base: str = os.getenv("AVATAR_API_BASE", "https://api.example-avatar.com/v1")
-    avatar_api_key: str = os.getenv("AVATAR_API_KEY", "your_avatar_api_key")
+    # HeyGen Lipsync
+    heygen_api_base: str = os.getenv("HEYGEN_API_BASE", "https://api.heygen.com")
+    heygen_api_key: str = os.getenv("HEYGEN_API_KEY", "")
+    heygen_mode: str = os.getenv("HEYGEN_MODE", "speed")  # speed $0.84/min | precision $1.74/min
 
     max_concurrency: int = 3
     request_timeout: float = 60.0
@@ -51,7 +65,10 @@ class SceneSpec:
     scene_id: str
     text: str
     voice_id: str  # [FIX] 原为 voice_iD，与引用处不一致
-    avatar_id: str
+    avatar_id: str = ""  # HeyGen 方案不用 avatar_id，保留兼容
+    # HeyGen 需要公网 URL：商家实拍正脸视频 + 克隆音频先传对象存储
+    source_video_url: Optional[str] = None
+    audio_url: Optional[str] = None
     b_roll_path: Optional[str] = None
     subtitle_text: Optional[str] = None
     target_duration: Optional[float] = None
@@ -76,35 +93,58 @@ class PipelineJob:
 # 2. 声音克隆客户端
 # ============================================================
 class VoiceCloneClient:
+    """MiniMax 声音克隆 + T2A 合成。
+
+    流程：upload(purpose=voice_clone) -> voice_clone(自定义 voice_id)
+         -> t2a_v2(model, text, voice_setting.voice_id) 返回 hex 编码音频。
+    克隆音色 $1.50/个（首次合成时扣费），7天不用会被删，需定期保活或重克隆。
+    样本要求：mp3/m4a/wav，10秒-5分钟，<=20MB。只克隆本人/已授权声音。
+    """
 
     def __init__(self, config: APIConfig, http_client: httpx.AsyncClient):
-        self.base = config.voice_api_base.rstrip("/")
-        self.headers = {"Authorization": f"Bearer {config.voice_api_key}"}
+        self.config = config
+        self.base = config.minimax_api_base.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {config.minimax_api_key}"}
         self.client = http_client
 
     async def clone_voice(self, name: str, ref_audio_path: str) -> str:
-        url = f"{self.base}/voices/clone"
+        # 1) 上传样本
         with open(ref_audio_path, "rb") as f:
-            files = {"sample": (Path(ref_audio_path).name, f, "audio/wav")}
-            data = {"name": name}
             resp = await self.client.post(
-                url, headers=self.headers, data=data, files=files
+                f"{self.base}/v1/files/upload",
+                headers=self.headers,
+                data={"purpose": "voice_clone"},
+                files={"file": (Path(ref_audio_path).name, f)},
             )
-            resp.raise_for_status()
-            return resp.json()["voice_id"]
+        resp.raise_for_status()
+        file_id = resp.json()["file"]["file_id"]
+        # 2) 克隆为自定义 voice_id（8-256字符，字母开头）
+        voice_id = f"merchant_{name}"[:64]
+        resp = await self.client.post(
+            f"{self.base}/v1/voice_clone",
+            headers={**self.headers, "Content-Type": "application/json"},
+            json={"file_id": file_id, "voice_id": voice_id},
+        )
+        resp.raise_for_status()
+        return voice_id
 
     async def synthesize_tts(self, voice_id: str, text: str, save_path: str) -> str:
-        url = f"{self.base}/tts/synthesize"
-        payload = {
-            "voice_id": voice_id,
-            "text": text,
-            "format": "mp3",
-            "sample_rate": 44100,
-        }
-        resp = await self.client.post(url, headers=self.headers, json=payload)
+        resp = await self.client.post(
+            f"{self.base}/v1/t2a_v2",
+            headers={**self.headers, "Content-Type": "application/json"},
+            json={
+                "model": self.config.minimax_model,
+                "text": text,
+                "stream": False,
+                "voice_setting": {"voice_id": voice_id, "speed": 1.0, "vol": 1.0, "pitch": 0},
+                "audio_setting": {"sample_rate": 44100, "bitrate": 128000, "format": "mp3"},
+            },
+        )
         resp.raise_for_status()
+        data = resp.json()
+        audio_hex = data["data"]["audio"]  # MiniMax 返回 hex 编码音频
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(save_path).write_bytes(resp.content)
+        Path(save_path).write_bytes(bytes.fromhex(audio_hex))
         return save_path
 
 
@@ -112,40 +152,50 @@ class VoiceCloneClient:
 # 3. AI 数字人驱动客户端
 # ============================================================
 class DigitalHumanClient:
+    """HeyGen Lipsync：把克隆音频贴到商家实拍正脸视频上并重驱动口型。
+
+    POST /v3/lipsyncs {video:{url}, audio:{url}, mode} -> data.lipsync_id
+    GET  /v3/lipsyncs/{id} 轮询 status=completed 后取结果视频 URL 下载。
+    Speed 适合单人正脸（转头>45度会漂），Precision 适合侧脸/遮挡。
+    输入必须是公网 HTTPS URL 或 HeyGen asset_id，本地文件先传对象存储。
+    """
 
     def __init__(self, config: APIConfig, http_client: httpx.AsyncClient):
         self.config = config
-        self.base = config.avatar_api_base.rstrip("/")
-        self.headers = {"Authorization": f"Bearer {config.avatar_api_key}"}
+        self.base = config.heygen_api_base.rstrip("/")
+        self.headers = {"X-Api-Key": config.heygen_api_key, "Content-Type": "application/json"}
         self.client = http_client
 
-    async def submit_render(self, avatar_id: str, audio_path: str) -> str:
-        url = f"{self.base}/videos/generate"
-        with open(audio_path, "rb") as f:
-            files = {"audio": (Path(audio_path).name, f, "audio/mpeg")}
-            data = {"avatar_id": avatar_id, "ratio": "9:16", "fps": "30"}
-            resp = await self.client.post(
-                url, headers=self.headers, data=data, files=files
-            )
-            resp.raise_for_status()
-            return resp.json()["task_id"]
+    async def submit_render(self, scene: SceneSpec) -> str:
+        if not scene.source_video_url or not scene.audio_url:
+            raise ValueError("HeyGen 需要 source_video_url 与 audio_url（公网HTTPS，先传对象存储）")
+        resp = await self.client.post(
+            f"{self.base}/v3/lipsyncs",
+            headers=self.headers,
+            json={
+                "video": {"url": scene.source_video_url},
+                "audio": {"url": scene.audio_url},
+                "mode": self.config.heygen_mode,
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()["data"]["lipsync_id"]
 
     async def wait_and_download(self, task_id: str, save_path: str) -> str:
-        status_url = f"{self.base}/videos/status/{task_id}"
-        for attempt in range(1, self.config.max_poll_attempts + 1):
-            resp = await self.client.get(status_url, headers=self.headers)
+        for _ in range(self.config.max_poll_attempts):
+            resp = await self.client.get(f"{self.base}/v3/lipsyncs/{task_id}", headers=self.headers)
             resp.raise_for_status()
-            data = resp.json()
+            data = resp.json().get("data", {})
             status = data.get("status")
             if status == "completed":
-                vid_resp = await self.client.get(data["video_url"])
-                vid_resp.raise_for_status()
+                video_url = data.get("video_url") or data.get("url")
+                vid = await self.client.get(video_url)
+                vid.raise_for_status()
                 Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-                Path(save_path).write_bytes(vid_resp.content)
+                Path(save_path).write_bytes(vid.content)
                 return save_path
-            # [FIX] 失败状态立即抛错，避免空转到超时
             if status in ("failed", "error", "cancelled"):
-                raise RuntimeError(f"数字人渲染失败 task_id={task_id} status={status} detail={data}")
+                raise RuntimeError(f"HeyGen 口型渲染失败 id={task_id} detail={data}")
             await asyncio.sleep(self.config.poll_interval)
         raise TimeoutError(f"超时任务 id={task_id}")
 
@@ -298,9 +348,8 @@ class ShortVideoPipeline:
             await voice_client.synthesize_tts(
                 scene.voice_id, scene.text, audio_path
             )
-            task_id = await avatar_client.submit_render(
-                scene.avatar_id, audio_path
-            )
+            # TODO 接入时：把 audio_path 传对象存储后回填 scene.audio_url
+            task_id = await avatar_client.submit_render(scene)
             scene.avatar_video_path = await avatar_client.wait_and_download(
                 task_id, str(work_dir / f"{scene.scene_id}_avatar.mp4")
             )
